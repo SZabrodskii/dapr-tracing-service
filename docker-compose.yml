@@ -1,0 +1,99 @@
+services:
+  nats:
+    image: nats:2.9
+    command: ["-js"]
+    ports:
+      - "4222:4222"
+
+  nats-init:
+    image: natsio/nats-box:latest
+    depends_on:
+      - nats
+    command: >
+      sh -lc 'set -e;
+      export PATH="/usr/local/bin:/usr/bin:/bin";
+      until /usr/local/bin/nats --server nats://nats:4222 stream ls >/dev/null 2>&1; do
+        echo "waiting for nats..."; sleep 1;
+      done;
+      /usr/local/bin/nats --server nats://nats:4222 stream info WORK >/dev/null 2>&1 || \
+      /usr/local/bin/nats --server nats://nats:4222 stream add WORK \
+        --subjects "work-request" \
+        --subjects "response.>" \
+        --storage memory \
+        --retention limits \
+        --discard new \
+        --replicas 1 \
+        --defaults;
+      '
+    restart: "no"
+
+  service-a:
+    build: ./service-a
+    volumes:
+      - ./service-a/logs:/app/logs
+    depends_on:
+      - nats
+    env_file: .env
+    ports:
+      - "5001:8080"
+
+  service-a-dapr:
+    image: daprio/daprd:1.11.5
+    command: [
+      "./daprd",
+      "--app-id", "service-a",
+      "--app-port", "8080",
+      "--dapr-http-port", "3500",
+      "--components-path", "/components",
+      "--config", "/config/config.yaml",
+      "--log-level", "debug"
+    ]
+    volumes:
+      - ./dapr/components:/components
+      - ./dapr/config:/config
+    depends_on:
+      - service-a
+      - nats
+      - nats-init
+    network_mode: "service:service-a"
+    env_file: .env
+
+
+  service-b:
+    build: ./service-b
+    volumes:
+      - ./service-b/logs:/app/logs
+    depends_on:
+      - nats
+    env_file: .env
+
+  service-b-dapr:
+    image: daprio/daprd:1.11.5
+    command: [
+      "./daprd",
+      "--app-id", "service-b",
+      "--app-port", "8081",
+      "--components-path", "/components",
+      "--config", "/config/config.yaml",
+      "--log-level", "debug"
+    ]
+    volumes:
+      - ./dapr/components:/components
+      - ./dapr/config:/config
+      - ./dapr/subscriptions/subscription-service-b.yaml:/components/subscription-service-b.yaml:ro
+    depends_on:
+      - service-b
+      - nats
+      - nats-init
+    network_mode: "service:service-b"
+    env_file: .env
+
+  promtail:
+    image: grafana/promtail:2.8.2
+    volumes:
+      - ./promtail/promtail-config.yml:/etc/promtail/config.yml
+      - ./service-a/logs:/var/log/service-a
+      - ./service-b/logs:/var/log/service-b
+    command: ["-config.file=/etc/promtail/config.yml", "-config.expand-env=true"]
+    env_file: .env
+
